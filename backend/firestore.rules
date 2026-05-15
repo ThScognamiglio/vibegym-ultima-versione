@@ -1,0 +1,120 @@
+
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1. HELPER FUNCTIONS
+    
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() && 
+             get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isAdmin == true;
+    }
+
+    function isPT() {
+      return isAuthenticated() && 
+             get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == "pt";
+    }
+
+    // Più semplice per permettere a Firestore di ottimizzare le query
+    function isPtOfClient(clientId) {
+      return isAuthenticated() && 
+             get(/databases/$(database)/documents/users/$(clientId)).data.ptAssigned == request.auth.uid;
+    }
+
+    // 2. RULES
+
+    // UTENTI
+    match /users/{userId} {
+      allow create: if isOwner(userId) && !request.resource.data.keys().hasAny(['isAdmin']) && (request.resource.data.role == "pt" || request.resource.data.role == "client");
+      allow update: if (isOwner(userId) && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isAdmin', 'isActive', 'role'])) || isAdmin();
+      // Qualsiasi PT può leggere i profili (necessario per lookup e liste)
+      allow read: if isOwner(userId) || isAdmin() || isPT() || (isAuthenticated() && resource.data.ptAssigned == request.auth.uid);
+    }
+
+    // LINK PT-CLIENTE
+    match /ptClients/{ptId}/clientRefs/{clientId} {
+      allow read, write: if isAuthenticated() && (request.auth.uid == ptId || request.auth.uid == clientId || isPT());
+    }
+
+    // ESERCIZI
+    match /exercises/{exerciseId} {
+      allow read: if isAuthenticated(); // Gli esercizi in sé non sono dati sensibili
+      allow create: if isPT() && request.resource.data.ptId == request.auth.uid;
+      allow update, delete: if isPT() && resource.data.ptId == request.auth.uid;
+    }
+
+    // SCHEDE (WORKOUTS)
+    match /workouts/{workoutId} {
+      allow create: if isPT() && request.resource.data.ptId == request.auth.uid;
+      allow read: if isAuthenticated() && (
+        isPT() || 
+        resource.data.clientId == request.auth.uid || 
+        isAdmin()
+      );
+      allow update, delete: if isPT() && resource.data.ptId == request.auth.uid;
+    }
+
+    match /workouts/{workoutId}/items/{itemId} {
+      allow read: if isAuthenticated();
+      allow write: if isPT();
+    }
+
+    // LOGS, SESSIONI e MISURE (Dati del Cliente)
+    // Permettiamo la lettura se l'utente è il proprietario O se è un PT
+    match /users/{userId}/logs/{logId} {
+      allow create, update, delete: if isOwner(userId);
+      allow read: if isOwner(userId) || isPT() || isPtOfClient(userId);
+    }
+
+    match /users/{userId}/sessions/{sessionId} {
+      allow create, update, delete: if isOwner(userId);
+      allow read: if isOwner(userId) || isPT() || isPtOfClient(userId);
+    }
+
+    match /users/{userId}/measurements/{measId} {
+      allow read, write: if isOwner(userId) || isPT() || isPtOfClient(userId);
+    }
+
+    // SOMMARI
+    match /clientExerciseSummaries/{clientId}/exercises/{exerciseId} {
+      allow read: if isOwner(clientId) || isPT();
+      allow write: if isOwner(clientId) || isPT();
+    }
+
+    match /clientPlanSummaries/{clientId}/plans/{planId} {
+      allow read: if isOwner(clientId) || isPT();
+      allow write: if isOwner(clientId) || isPT();
+    }
+
+    // GRUPPI MUSCOLARI
+    match /muscleGroups/{groupId} {
+      allow read: if isAuthenticated(); 
+      allow write: if isAdmin();
+    }
+
+    // ARCHIVIO IBRIDO HOT/COLD
+    // Il blob mensile contiene i log > 30 giorni. Il PT può leggerlo per l'analisi.
+    match /users/{userId}/history_snapshot/{monthId} {
+      allow read: if isOwner(userId) || isPtOfClient(userId);
+      allow write: if isOwner(userId);
+    }
+
+    // Preview leggera (solo date attive, nessun dato sensibile su pesi/reps).
+    // Solo il cliente la legge — serve alla ConsistencyHeatmap.
+    match /users/{userId}/history_snapshot_preview/{monthId} {
+      allow read, write: if isOwner(userId);
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
